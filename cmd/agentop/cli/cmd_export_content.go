@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/term"
@@ -248,12 +249,12 @@ Flags:
 		fmt.Fprintln(stderr, "cortex export-content: no --endpoint given and no local Cortex is configured")
 		return 1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), exportTimeout)
-	defer cancel()
+	stall := newStallBound()
+	defer stall.stop()
 	client := apiclient.New(target)
-	body, err := client.ContentExport(ctx, sessions.ids, *since, *raw)
+	body, err := client.ContentExport(stall.ctx, sessions.ids, *since, *raw)
 	if err != nil {
-		fmt.Fprintf(stderr, "cortex export-content: %v\n", err)
+		fmt.Fprintf(stderr, "cortex export-content: %v\n", stall.err(err))
 		if errors.Is(err, apiclient.ErrNotFound) {
 			fmt.Fprintln(stderr, "  this proxy has no session archive, or predates /v1/content-export (`cortex update`)")
 		}
@@ -283,18 +284,45 @@ Flags:
 		defer f.Close()
 		dest, where = f, *out
 	}
+	// The stall clock stops while the output blocks: a slow output is not a silent proxy.
+	dest = stall.out(dest)
 	var gz *gzip.Writer
 	if *gzipOut {
 		gz = gzip.NewWriter(dest)
 		dest = gz
 	}
+	// body → wholeLines → lineCounter → gzip → file: only whole lines reach the file, and the
+	// counter counts what did.
 	counted := &lineCounter{w: dest}
-	if _, err := io.Copy(counted, body); err != nil {
-		fmt.Fprintf(stderr, "cortex export-content: %v\n", err)
-		if gz != nil {
-			_ = gz.Flush() // no trailer: the file reads as incomplete, as `cortex export` leaves it
+	lines := &wholeLines{w: counted}
+	if _, err := io.Copy(lines, stall.body(body)); err != nil {
+		fmt.Fprintf(stderr, "cortex export-content: %v\n", stall.err(err))
+		if counted.err != nil {
+			// The disk failed, not the export: what is on it may end anywhere.
+			fmt.Fprintf(stderr, "  writing %s failed; it is incomplete and may end in a part line\n", where)
+			return 1
 		}
-		fmt.Fprintf(stderr, "  the export failed part-way; %s holds every complete line before it\n", where)
+		// The part of a line still arriving is dropped, so the file ends on a whole line.
+		//
+		// A gzip file is FLUSHED, NEVER CLOSED, here, as `cortex export` does: Close writes the
+		// trailer that makes the stream pass its CRC check, and a short export that passes
+		// gzip -t cannot be told from a whole one once the exit code is gone. Flushed, every
+		// tool reports it incomplete, and gzip -dc still recovers the lines before the failure.
+		if gz != nil {
+			if ferr := gz.Flush(); ferr != nil {
+				fmt.Fprintf(stderr, "cortex export-content: %v\n  writing %s failed; it is incomplete\n", ferr, where)
+				return 1
+			}
+			fmt.Fprintf(stderr, "  the export stopped part-way; %s is incomplete; gzip -dc %s recovers the %s complete lines before that point (on macOS its gzip may drop the last 64kB)\n",
+				where, shellArg(*out), plainCount(counted.lines))
+			return 1
+		}
+		fmt.Fprintf(stderr, "  the export stopped part-way: %s holds the %s complete lines before that point, and not the rest\n",
+			where, plainCount(counted.lines))
+		return 1
+	}
+	if err := lines.Close(); err != nil {
+		fmt.Fprintf(stderr, "cortex export-content: %v\n  writing %s failed; it is incomplete\n", err, where)
 		return 1
 	}
 	if gz != nil {
@@ -322,7 +350,7 @@ Flags:
 // clientHint is "" when client names are set, and otherwise where to add them: each person keeps
 // their own list, on their own machine.
 func exportGroups(c *apiclient.Client, since string, stderr io.Writer) (groups []exportpick.Group, checksOff, clientHint string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), exportTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), labelsFetchTimeout)
 	defer cancel()
 	list, err := c.ListSessionsArchived(ctx)
 	if err != nil {
@@ -365,6 +393,12 @@ func portableExportListFolder() (string, bool) {
 	}
 	return "the " + portable.DirName + " folder of the portable Cortex in use", true
 }
+
+// labelsFetchTimeout bounds the two requests --list and --choose make, the session list and the
+// labels. Each is one JSON answer, not a stream: the proxy works out the labels and only then
+// answers, so apiclient.HeaderTimeout (two minutes) bounds that wait, and this is the budget
+// for the rest. It is the ten minutes these requests always had.
+const labelsFetchTimeout = 10 * time.Minute
 
 // exportNamedEndpoint is whether this export-content run was given --endpoint.
 var exportNamedEndpoint bool

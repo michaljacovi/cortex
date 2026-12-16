@@ -110,6 +110,22 @@ var streamDefaultTimeout = 60 * time.Second
 // streamDeadline applies streamDefaultTimeout; tests replace it to end the call at a chosen point.
 var streamDeadline = context.WithTimeout
 
+// ownLivenessKey marks a context whose caller bounds the stream's liveness itself (WithOwnLiveness).
+type ownLivenessKey struct{}
+
+// WithOwnLiveness marks ctx as one whose caller bounds a streamed call itself, so getBody adds no
+// streamDefaultTimeout to it. For a caller that ends the call when no bytes arrive for a while,
+// however long the whole transfer takes: an export of a large archive can run for many minutes
+// while it keeps sending (#2529). A deadline on ctx still applies as always.
+func WithOwnLiveness(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownLivenessKey{}, true)
+}
+
+func ownsLiveness(ctx context.Context) bool {
+	v, _ := ctx.Value(ownLivenessKey{}).(bool)
+	return v
+}
+
 // New returns a Client pointed at endpoint (e.g. "http://localhost:9094").
 // Trailing slash is tolerated.
 func New(endpoint string) *Client {
@@ -511,7 +527,8 @@ func (c *Client) GetPluginCatalog(ctx context.Context) (*PluginCatalog, error) {
 // snapshot, which reaches hundreds of megabytes — can stream the body while still sharing
 // this one place that knows how the API reports 404 and other statuses. See snapshot.go.
 //
-// A DEADLINE-LESS CALLER GETS streamDefaultTimeout, and it has to outlive this function: the
+// A DEADLINE-LESS CALLER GETS streamDefaultTimeout, unless it bounds liveness itself
+// (WithOwnLiveness), and the default has to outlive this function: the
 // body is returned unread, so a deferred cancel would abort the caller's first Read. It
 // travels with the body instead and fires on Close — see bodyWithCancel. Every FAILURE path
 // releases it here, through one deferred check on the named error rather than a call before
@@ -519,7 +536,7 @@ func (c *Client) GetPluginCatalog(ctx context.Context) (*PluginCatalog, error) {
 // added.
 func (c *Client) getBody(ctx context.Context, path string) (body io.ReadCloser, err error) {
 	cancel := context.CancelFunc(func() {})
-	if _, ok := ctx.Deadline(); !ok {
+	if _, ok := ctx.Deadline(); !ok && !ownsLiveness(ctx) {
 		ctx, cancel = streamDeadline(ctx, streamDefaultTimeout)
 	}
 	defer func() {

@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,31 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/rossoctl/cortex/cmd/agentop/apiclient"
 )
-
-// exportTimeout bounds the one request this command makes, body read included.
-//
-// GENEROUS AGAINST THE WALK IT BOUNDS, deliberately: the server decodes every segment in
-// the window single-threaded, once each (Archive.NewestFirst), which EXTRAPOLATES to ~10s
-// for a 30-day archive — a figure from a smaller fixture, not a measurement of one, so the
-// real number for a busy month may be above it (#1830 review). Nothing benchmarks the walk
-// yet: #1895 covers measuring it.
-//
-// This budget exists to catch a live-but-pathologically-slow walk rather than to be tight
-// against a healthy one, so an optimistic estimate costs nothing here — but do not quote
-// the ten seconds as a measurement.
-//
-// A proxy that stalls is caught sooner and elsewhere: HeaderTimeout (2 minutes)
-// bounds the wait for the first byte, and the walk flushes a line per record, so silence
-// on a live connection means no records, not no progress.
-//
-// Unlike costFetchTimeout this is not "the bound the request actually gets" — a caller
-// scripting this client may pass its own deadline and apiclient defers to it. It is the
-// budget THIS command asks for, which is the shape runCost gives costFetchTimeout.
-const exportTimeout = 10 * time.Minute
 
 // runExport writes the archive's content-free records to a file or stdout: the
 // `GET /v1/export` endpoint as a command, for the analysis that happens outside the tool.
@@ -107,8 +84,9 @@ byte, naming as many of the sessions it does hold as the refusal has room for, t
 count of the rest; a proxy with no session archive (a cluster sidecar, or one predating
 /v1/export) answers 404.
 
-A large archive can take a while to walk server-side; this command waits up to ten
-minutes before giving up. A walk that dies part-way exits non-zero and says so: the
+A large archive can take a while to walk server-side; this command waits as long as
+data keeps arriving, and gives up only when none has arrived for ten minutes. A walk
+that dies part-way exits non-zero and says so: the
 output holds every complete record written before the failure, never a short file
 reported as a whole one. With --gzip the file is left without its gzip trailer instead,
 so every tool that opens it reports it as incomplete rather than valid-but-short.
@@ -197,17 +175,19 @@ Flags:
 		return 1
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), exportTimeout)
-	defer cancel()
+	// No bound on the whole export, only on a silence: a month of traffic can take many
+	// minutes to arrive, and a total bound cut it off part-way (#2529).
+	stall := newStallBound()
+	defer stall.stop()
 	// Kept rather than inlined: Endpoint() is target with its trailing slashes trimmed,
 	// which is what the hint below must print. `--endpoint http://host:47601/` would
 	// otherwise produce `http://host:47601//v1/sessions?archived=true`, and ServeMux
 	// answers a doubled slash with a 307 whose HTML body is all `curl -s` would show —
 	// a fallback leading into a second dead end.
 	client := apiclient.New(target)
-	body, err := client.Export(ctx, sessions.ids, *since, *withToolCalls)
+	body, err := client.Export(stall.ctx, sessions.ids, *since, *withToolCalls)
 	if err != nil {
-		fmt.Fprintf(stderr, "cortex export: %v\n", err)
+		fmt.Fprintf(stderr, "cortex export: %v\n", stall.err(err))
 		switch {
 		case errors.Is(err, apiclient.ErrNotFound):
 			// A reachable proxy with no archive — a cluster sidecar, or an install with
@@ -277,6 +257,8 @@ Flags:
 	// With --gzip the counter sits BEFORE the gzip writer — body → lineCounter →
 	// gzip.Writer → file — so it counts the uncompressed records, and its write-error
 	// flag still catches a failed write at the file, which gzip.Writer propagates.
+	// The stall clock stops while the output blocks: a slow output is not a silent proxy.
+	dest = stall.out(dest)
 	var gz *gzip.Writer
 	countedDest := dest
 	if *gzipOut {
@@ -284,21 +266,29 @@ Flags:
 		countedDest = gz
 	}
 	counted := &lineCounter{w: countedDest}
-	if _, err := io.Copy(counted, body); err != nil {
-		fmt.Fprintf(stderr, "cortex export: %v\n", err)
+	// Only whole records reach the output: the bytes after the last newline wait for theirs.
+	// The proxy ends a failed walk between records, but this command's own stall bound, or a
+	// broken connection, can cut the stream anywhere (#2529).
+	whole := &wholeLines{w: counted}
+	if _, err := io.Copy(whole, stall.body(body)); err != nil {
+		fmt.Fprintf(stderr, "cortex export: %v\n", stall.err(err))
 		// Which END broke decides what to say, and io.Copy's error alone does not tell
 		// them apart. A failed write is the local disk (--out to a small partition), and
 		// it can stop mid-line, so promising whole records there would be wrong twice:
-		// wrong cause, wrong guarantee. A failed read is the walk, which only ever ends
-		// the stream at a record boundary.
+		// wrong cause, wrong guarantee. A failed read leaves the part record still
+		// arriving held back, so what was written ends at a record boundary.
 		//
 		// The gzip writer is DELIBERATELY FLUSHED, NEVER CLOSED, here. Close writes the
 		// trailer that makes the stream pass its CRC check; closing it now would hand
 		// the consumer a file every tool reports as whole, off a copy that failed.
 		// Flush writes a sync-flush block and no trailer, so the file still reads as
-		// incomplete while holding every byte the copy wrote — and the walk only ever
-		// ends a stream between records, so what it holds ends at a record boundary:
-		// the same every-complete-record guarantee the plain path gives.
+		// incomplete while holding every byte the copy wrote, and those end at a record
+		// boundary: the same every-complete-record guarantee the plain path gives.
+		// The walk did not fail when this command stopped waiting for it.
+		stopped := "the walk failed part-way"
+		if stall.stalled(err) {
+			stopped = "the export stopped part-way"
+		}
 		if counted.err != nil {
 			fmt.Fprintf(stderr, "  writing %s failed; it may end in a partial line\n", where)
 		} else if *gzipOut {
@@ -312,11 +302,16 @@ Flags:
 			// The macOS caveat is one clause, not the docs' paragraph: /usr/bin/gzip
 			// there reads in 64kB pieces and drops the last one off a stream without
 			// a trailer. A full inflate loses nothing; the docs say how.
-			fmt.Fprintf(stderr, "  the walk failed part-way; %s is incomplete; gzip -dc %s recovers the records before it (on macOS its gzip may drop the last 64kB)\n",
-				where, shellArg(*out))
+			fmt.Fprintf(stderr, "  %s; %s is incomplete; gzip -dc %s recovers the records before it (on macOS its gzip may drop the last 64kB)\n",
+				stopped, where, shellArg(*out))
 		} else {
-			fmt.Fprintf(stderr, "  the walk failed part-way; %s holds every complete record before it\n", where)
+			fmt.Fprintf(stderr, "  %s; %s holds every complete record before it\n", stopped, where)
 		}
+		return 1
+	}
+	if err := whole.Close(); err != nil {
+		fmt.Fprintf(stderr, "cortex export: %v\n", err)
+		fmt.Fprintf(stderr, "  writing %s failed; it may end in a partial line\n", where)
 		return 1
 	}
 	if gz != nil {

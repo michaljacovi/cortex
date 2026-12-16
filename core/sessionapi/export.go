@@ -231,7 +231,8 @@ func parseSince(s string) (time.Duration, error) {
 // Flushing per record keeps a consumer piping this through jq or wc current as the walk
 // runs, rather than at the end of a response that can be a month of traffic; the walk
 // takes long enough on a large archive that a consumer tailing one live should not wait
-// for the buffer (how long exactly is unbenchmarked — see exportTimeout's note).
+// for the buffer (how long exactly is unbenchmarked; the client gives up only when no
+// bytes arrive for a while, see exportStallTimeout in cmd/agentop/cli).
 //
 // The wrote flag records that Write was CALLED, which is the same thing as "the status
 // line is gone": net/http commits the 200 on entry to a write, whatever that write then

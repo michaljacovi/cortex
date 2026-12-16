@@ -1097,7 +1097,9 @@ refused in the same way.
 
 To export everything, omit the flag.
 
-A large archive takes time to walk. The command waits up to ten minutes.
+A large archive takes time to walk. The command waits as long as data keeps arriving,
+and gives up only when no data has arrived for ten minutes. Time the output spends
+blocked, such as a pipe into a pager, does not count.
 
 ## Read the refusals
 
@@ -1270,8 +1272,10 @@ With `--gzip` the guarantee keeps its shape. The command flushes the gzip stream
 never closes it after a failed copy: a closed stream carries a CRC that passes, and that
 would make a broken stream read as whole. A flush writes a sync-flush block and no
 trailer, so the file still ends reading as incomplete, and it holds every byte the copy
-wrote. The walk only ever ends a stream between records, so what the file holds ends at
-a record boundary: the same every-complete-record guarantee the plain path gives.
+wrote. The command writes only whole records: when the stream stops in the middle of a
+record, because the walk failed or because no data arrived for ten minutes, it drops
+that part record. So what the file holds ends at a record boundary: the same
+every-complete-record guarantee the plain path gives.
 
 One caveat on reading it back, on a Mac: `/usr/bin/gzip` there reads its input in 64kB
 pieces and drops the last piece off a stream without a trailer, so `gzip -dc` can lose
